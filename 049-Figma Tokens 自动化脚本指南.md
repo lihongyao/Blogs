@@ -40,10 +40,10 @@
 ```
 Figma 设计变量
         ↓（脚本执行：REST API 拉取）
-生成 JSON Tokens（figma-variables.json）
-        ↓（脚本解析）
+拉取 /local（取值）+ /published（定清单、updatedAt）
+        ↓（脚本解析 + 未发布改动检查）
 转换为前端可用格式
-  ├── figma-variables.json   # 解析出来的 json Tokens，便于排查，文件转换基于此 json
+  ├── figma-variables.baseline.json  # 基线：已发布变量的 updatedAt 与产出值，用于未发布改动检查，也便于排查
   ├── primitives/index.css   # 基础 Tokens
   ├── fonts/index.css        # 字体相关处理，解决响应式断点字体导致 className 冗长问题
   ├── skins/*.css            # 皮肤语义 Tokens
@@ -59,6 +59,67 @@ Figma 设计变量
 - 前端友好：输出结构化 CSS 变量
 - 可扩展性高：可继续生成 TS、Tailwind 配置等
 - 降低沟通成本：始终让代码与设计稿保持一致
+- 以已发布为准：美术本地还没发布的改值、删除不会混进产物（见下文「以已发布为准」）
+
+# 以已发布为准
+
+## 为什么要同时请求 `/local` 与 `/published`
+
+Figma Variables REST API 有两个读取接口，但**没有任何接口能直接拿到「已发布的变量值」**：
+
+| 接口 | 返回内容 | 问题 |
+| --- | --- | --- |
+| `GET /v1/files/:file_key/variables/local` | 文件里所有变量的**当前值**（`valuesByMode`） | 是设计稿工作区，包含美术还没发布的改动 |
+| `GET /v1/files/:file_key/variables/published` | 已发布变量的 id、名字、所属集合、`updatedAt` | **不含值** |
+
+所以脚本的做法是：用 `/published` 决定产出哪些变量，值从 `/local` 取。
+
+## 坑：本地未发布的改动会混进产物
+
+美术通常在同一个文件里持续迭代。比如 v1 已发布，美术正在为 v2 修改变量，但还没发布；此时开发为 v1 重新拉取变量，`/local` 返回的就是 v2 的草稿值，产物被意外改掉。删除同理：美术本地删了变量但没发布删除，`/published` 里还有、`/local` 里已经没有，拿不到值。
+
+## 解法：基线 + `updatedAt`
+
+每次拉取后，脚本把每个已发布变量的 `updatedAt`（来自 `/published`）和各 mode 的产出值写入基线 `src/assets/styles/figma-variables.baseline.json`。下次拉取时逐个比对：
+
+| 情况 | 判定 | 结果 |
+| --- | --- | --- |
+| 值变了，`updatedAt` 没变 | 本地改值未发布 | 沿用基线旧值，并警告 |
+| 值变了，`updatedAt` 也变了 | 重新发布过 | 采用新值，更新基线 |
+| 别名只是目标改名（`var(--xx)` 文本变了，指向的变量 id 没变） | 不算改值 | 采用新值 |
+| 本地删了，`/published` 里还有，基线里有旧值 | 本地删除未发布 | 沿用基线旧值，并警告；引用它的别名按已发布名解析 |
+| 本地删了，基线里也没有 | 拿不到值 | 警告并跳过 |
+| 新变量、新 mode、没有基线（首次拉取） | — | 采用新值，写入基线 |
+
+另外，`/published` 一个变量都没有时直接报错退出，避免产出空 CSS、清空基线。
+
+两个命令行参数：
+
+- `--strict`：发现未发布改动（改值或删除）就报错退出，不写任何文件，适合在提交前或 CI 中使用
+- `--accept-local`：不做检查，直接采用本地值并重建基线，用于美术确认要用本地值、或基线需要重建时
+
+## 局限：基线不是「已发布的值」
+
+基线记录的是**上一次拉取时的产出值**，只有在「每次发布后都拉一次」的前提下，它才约等于已发布的值。检查只能保护「从上次拉取到现在，中间没有新的发布」这一种情况。
+
+例如：
+
+| 时间点 | 基线 | `/published` 的 `updatedAt` | `/local` 的值 |
+| --- | --- | --- | --- |
+| v1 发布后拉取 | 蓝，T1 | T1 | 蓝 |
+| v2 发布（开发没拉取） | 蓝，T1 | **T2** | 红 |
+| 美术本地改成黑（没发布） | 蓝，T1 | T2 | **黑** |
+| 此时拉取 | — | T2 | 黑 |
+
+拉取时 `updatedAt` 从 T1 变成了 T2，脚本判定为「重新发布过」并采用本地值，最终产物是**黑色，且没有警告**：发布出去的红色从未被拉取过，API 也拿不到。
+
+规避方式：
+
+1. **每次发布后及时拉取一次**并提交基线，哪怕当前不开发该版本（成本最低）
+2. **订阅 Figma Webhook 的 `LIBRARY_PUBLISH` 事件**，在发布时自动拉取并保存基线（需要一个接收 webhook 的服务）
+3. **设计侧使用 Figma Branch**，下一版本的改动在分支里进行，主文件只在合并发布时变化
+
+> 注意：该判定依赖「美术重新发布后，`/published` 中对应变量的 `updatedAt` 会更新」，接入前建议先实测一次。
 
 # 实现
 
@@ -107,8 +168,13 @@ Figma 设计变量
    $ tree scripts/gen-figma-variables 
    scripts/gen-figma-variables
    ├── index.ts
+   ├── published-guard.ts
    └── type.d.ts
    ```
+
+- `type.d.ts`：Figma 接口与 Tokens 的类型定义
+- `index.ts`：拉取、解析、生成 CSS 的主流程
+- `published-guard.ts`：未发布改动检查与基线读写
 
 ### `type.d.ts`
 
@@ -233,6 +299,14 @@ Figma 设计变量
    import fs from "node:fs";
    import path from "node:path";
    import { fileURLToPath } from "node:url";
+   
+   import {
+     createPublishedGuard,
+     formatGuardReport,
+     readBaseline,
+     readGuardOptions,
+     serializeBaseline,
+   } from "./published-guard";
    import type { Color, FigmaLocalResponse, FigmaPublishedResponse, TokenMode, Tokens, VariableAlias } from "./type";
    
    /**
@@ -241,6 +315,12 @@ Figma 设计变量
     * 2. 皮肤 tokens: "semantic-color"
     * 3. 主题 tokens: "semantic-radius", "semantic-space"
     * 4. 字体 tokens: "text-style"
+    *
+    * 值取自 /local（设计稿工作区）。已发布变量在本地改了值、或删了但没重新发布时，靠 published-guard 比对
+    * /published 的 updatedAt 拦下，沿用 figma-variables.baseline.json 里的旧值（本地删了、基线里也没有的只警告、不产出）：
+    *   pnpm gen-figma-variables                 # 有未发布改值：沿用旧值并警告
+    *   pnpm gen-figma-variables --strict        # 有未发布改值：报错退出，不写文件
+    *   pnpm gen-figma-variables --accept-local  # 不检查，直接采用本地值并刷新基线
     */
    
    // Figma API 访问令牌和文件Key
@@ -260,6 +340,7 @@ Figma 设计变量
      themes: path.resolve(styleRoot, "themes"),
      fonts: path.resolve(styleRoot, "fonts"),
    } as const;
+   const baselineFile = path.resolve(styleRoot, "figma-variables.baseline.json");
    
    // 接口地址
    const host = `https://api.figma.com/v1/files/${figmaFileKey}/variables`;
@@ -273,19 +354,47 @@ Figma 设计变量
      console.log("Fetching Figma published variables...");
      const publishedSource = (await fetchFigmaVariables("/published")) as FigmaPublishedResponse;
    
-     // 2. 解析变量数据
+     // 变量以已发布为准：一个已发布变量都没有时中止，避免产出空 CSS、清空基线
+     if (Object.keys(publishedSource.meta.variables).length === 0) {
+       console.error("✗ 没有已发布的变量，请设计师先发布库再拉，本次未写任何文件");
+       process.exit(1);
+     }
+   
+     // 2. 解析变量数据（带未发布改值检查）
      console.log("Parsing variables...");
-     const parsedVariables = parseVariables(localSource, publishedSource);
+     const options = readGuardOptions();
+     const previous = options.acceptLocal ? undefined : readBaseline(baselineFile, figmaFileKey);
+     const guard = createPublishedGuard(publishedSource, previous);
+     const { tokens: parsedVariables, missing } = parseVariables(localSource, publishedSource, guard);
    
-     // 3. 输出 source.json（供排查问题使用）
-     console.log("Generating source file...");
-     ensureDir(styleRoot);
-     const sourcePath = path.join(styleRoot, "figma-variables.json");
-     fs.writeFileSync(sourcePath, JSON.stringify(parsedVariables, null, 2), "utf-8");
+     const driftLines = formatGuardReport(guard, options.strict);
+     if (driftLines.length > 0 && options.strict) {
+       console.error(driftLines.join("\n"));
+       process.exit(1);
+     }
+     if (driftLines.length > 0) console.warn(driftLines.join("\n"));
+     if (missing.length > 0) {
+       console.warn(
+         [
+           `⚠️ ${missing.length} 个已发布变量在 Figma 本地被删了、基线里也没有旧值，本次不产出：`,
+           ...missing.map((name) => `  ${name}`),
+         ].join("\n"),
+       );
+     }
+     if (options.acceptLocal) {
+       console.log("ℹ️ --accept-local：不做未发布改值检查，直接采用本地值并刷新基线");
+     } else if (!previous) {
+       console.log("ℹ️ 本次无基线，不做未发布改值检查，只写入基线");
+     }
    
-     // 4. 生成 CSS 变量文件
+     // 3. 生成 CSS 变量文件
      console.log("Generating CSS variables...");
      generateCSS(parsedVariables, { mode: "layered" });
+   
+     // 4. 输出基线 json（未发布改值检查用，也供排查问题使用）
+     ensureDir(styleRoot);
+     fs.writeFileSync(baselineFile, serializeBaseline(figmaFileKey, guard.baseline), "utf-8");
+     console.log(`✅ 基线已生成: ${baselineFile}`);
    })();
    
    // ================== 工具函数 ==================
@@ -335,9 +444,14 @@ Figma 设计变量
     * 9. ...
     * @param localSource 本地变量数据
     * @param publishedSource 已发布变量数据
+    * @param guard 未发布改值检查，见 published-guard.ts
     * @returns
     */
-   function parseVariables(localSource: FigmaLocalResponse, publishedSource: FigmaPublishedResponse) {
+   function parseVariables(
+     localSource: FigmaLocalResponse,
+     publishedSource: FigmaPublishedResponse,
+     guard: ReturnType<typeof createPublishedGuard>,
+   ) {
      /**
       * 1. 获取已发布的集合和变量Keys
       */
@@ -347,20 +461,37 @@ Figma 设计变量
      /**
       * 2. 在本地数据中过滤出已发布的集合和变量对应的数据体
       */
-     const variableCollections = Object.fromEntries(Object.entries(localSource.meta.variableCollections).filter(([key]) => publishedCollectionKeys.has(key)));
-     const variables = Object.fromEntries(Object.entries(localSource.meta.variables).filter(([key]) => publishedVariableKeys.has(key)));
+     const variableCollections = Object.fromEntries(
+       Object.entries(localSource.meta.variableCollections).filter(([key]) => publishedCollectionKeys.has(key)),
+     );
+     const variables = Object.fromEntries(
+       Object.entries(localSource.meta.variables).filter(([key]) => publishedVariableKeys.has(key)),
+     );
    
      /**
       * 3. 定义变量，存储解析结果（json）
       */
      const parsedVariables: Tokens = {};
+     /** 本地已删、基线里也没有旧值的已发布变量 */
+     const missing = new Set<string>();
+     const publishedVariables = publishedSource.meta.variables;
    
      /**
       * 4. 遍历集合，解析变量
       */
    
      for (const collection of Object.values(variableCollections)) {
-       const { modes, variableIds, name: collectionName } = collection;
+       const { modes, name: collectionName } = collection;
+       // 本地删了没发布的变量已不在 variableIds 里，按已发布清单补在后面
+       const variableIds = [
+         ...collection.variableIds,
+         ...Object.values(publishedVariables)
+           .filter(
+             ({ id, variableCollectionId }) =>
+               variableCollectionId === collection.id && !collection.variableIds.includes(id),
+           )
+           .map(({ id }) => id),
+       ];
    
        const modesData: TokenMode[] = [];
    
@@ -370,23 +501,45 @@ Figma 设计变量
          for (const varId of variableIds) {
            const variable = variables[varId];
            /**
-            * 跳过不存在的变量
+            * 本地已删（仍已发布）：沿用基线旧值，基线里没有就跳过并记下
             */
-           if (!variable) continue;
+           if (!variable) {
+             const variableName = publishedVariables[varId]?.name;
+             if (!variableName) continue;
+             const restored = guard.restore({
+               variableId: varId,
+               name: `${collectionName} / ${variableName}`,
+               mode: mode.name,
+             });
+             if (restored === undefined) {
+               missing.add(`${collectionName} / ${variableName}`);
+               continue;
+             }
+             modeData.values.push({
+               key: formatVariableName(collectionName === "text-style" ? `${mode.name}-${variableName}` : variableName),
+               value: restored,
+             });
+             continue;
+           }
    
            /**
             * 获取当前 mode 下的变量值（初始值）
             */
            let value = variable.valuesByMode[mode.modeId];
+           let aliasOf: string | undefined;
    
            /**
             * 处理引用变量 (VARIABLE_ALIAS)
             * 判断 value 是否是别名，即语义化变量，引用了另一个变量
             */
            if (value && typeof value === "object" && (value as VariableAlias).type === "VARIABLE_ALIAS") {
-             const aliasVar = variables[(value as VariableAlias).id];
-             if (!aliasVar) continue;
-             value = `var(${formatVariableName(aliasVar.name)})`;
+             const aliasId = (value as VariableAlias).id;
+             // 目标本地已删但仍已发布、基线里有：按已发布名引用
+             const aliasName =
+               variables[aliasId]?.name ?? (guard.has(aliasId) ? publishedVariables[aliasId]?.name : undefined);
+             if (!aliasName) continue;
+             aliasOf = aliasId;
+             value = `var(${formatVariableName(aliasName)})`;
            }
    
            /**
@@ -416,7 +569,14 @@ Figma 设计变量
            /**
             * 存储
             */
-           modeData.values.push({ key, value: value as string });
+           const output = guard.resolve({
+             variableId: variable.id,
+             name: `${collectionName} / ${variable.name}`,
+             mode: mode.name,
+             value: String(value),
+             aliasOf,
+           });
+           modeData.values.push({ key, value: output });
          }
    
          modesData.push(modeData);
@@ -425,7 +585,7 @@ Figma 设计变量
        parsedVariables[collectionName] = { modes: modesData };
      }
    
-     return parsedVariables;
+     return { tokens: parsedVariables, missing: [...missing] };
    }
    
    /**
@@ -824,7 +984,10 @@ Figma 设计变量
     * - core：基础 tokens + skins + themes（多文件）
     * - minified：全量合并为单文件
     */
-   export function generateCSS(parsedVariables: Tokens, options: { mode: "split" | "layered" | "bundle" } = { mode: "split" }) {
+   export function generateCSS(
+     parsedVariables: Tokens,
+     options: { mode: "split" | "layered" | "bundle" } = { mode: "split" },
+   ) {
      switch (options.mode) {
        case "split":
          generatorPrimitives(parsedVariables);
@@ -853,6 +1016,191 @@ Figma 设计变量
    
    ```
 
+### `published-guard.ts`
+
+   ```ts
+   // 「未发布改值」检查 + 基线 json（src/assets/styles/figma-variables.baseline.json）
+   //
+   // 背景：Figma REST 拿不到已发布的变量值，值只能从 /local（设计稿工作区）取；
+   //   设计在本地改了已发布变量的值但没重新发布（比如在做下一版），直接拉会把这些值带进 CSS。
+   // 判定：/published 每个变量带 updatedAt。基线 json 记下上次产出时每个变量的 updatedAt 与各 mode 的值，
+   //   重新拉取时「值变了、updatedAt 没变」就是本地未发布的改动 → 沿用基线里的旧值并列出来。
+   //   updatedAt 变了（重新发布过）、新变量、新 mode、没有基线时都直接用新值。
+   //   别名按指向的变量 id 比较：只是目标改名（var(--xx) 文本变了）不算改值。
+   // 本地删除没发布：变量还在 /published、/local 里已经没有，基线里有就用 restore 沿用旧值（也列出来），
+   //   基线里没有（首次拉取、--accept-local）才拿不到值，由脚本警告并跳过。
+   // 基线 json 同时也是排查用的变量清单（替代原来的 figma-variables.json）。
+   // 命令行：
+   //   --strict        发现未发布改动就报错退出，不写任何文件
+   //   --accept-local  不做检查，直接用本地值并刷新基线（设计确认要用本地值、或基线需要重建时）
+   import fs from "node:fs";
+   
+   import type { FigmaPublishedResponse } from "./type";
+   
+   type TBaselineValue = {
+     value: string;
+     /** 别名指向的变量 id；别名之间只比这个，不比 var(--xx) 文本 */
+     aliasOf?: string;
+   };
+   
+   type TBaselineVariable = {
+     /** 集合 / 变量名 */
+     name: string;
+     /** /published 里的 updatedAt */
+     updatedAt: string;
+     /** mode 名 → 值 */
+     values: Record<string, TBaselineValue>;
+   };
+   
+   /** variableId → 记录 */
+   export type TBaselineVariables = Record<string, TBaselineVariable>;
+   
+   export type TBaselineFile = {
+     note: string;
+     fileKey: string;
+     variables: TBaselineVariables;
+   };
+   
+   export type TDrift = {
+     /** 集合 / 变量名 */
+     name: string;
+     mode: string;
+     from: string;
+     to: string;
+   };
+   
+   export type TRestored = {
+     /** 集合 / 变量名 */
+     name: string;
+   };
+   
+   export type TGuardOptions = {
+     strict: boolean;
+     acceptLocal: boolean;
+   };
+   
+   const BASELINE_NOTE =
+     "由 gen-figma-variables 生成：已发布变量的 updatedAt 与产出值，用于「未发布改值」检查，请勿手改；需要重建时带 --accept-local 重新拉取";
+   
+   export const readGuardOptions = (argv = process.argv): TGuardOptions => ({
+     strict: argv.includes("--strict"),
+     acceptLocal: argv.includes("--accept-local"),
+   });
+   
+   /** 读基线；文件不存在或不是这个 Figma 文件的基线时返回 undefined */
+   export function readBaseline(file: string, fileKey: string): TBaselineVariables | undefined {
+     if (!fs.existsSync(file)) return undefined;
+   
+     const baseline = JSON.parse(fs.readFileSync(file, "utf-8")) as TBaselineFile;
+     return baseline.fileKey === fileKey ? baseline.variables : undefined;
+   }
+   
+   export const serializeBaseline = (fileKey: string, variables: TBaselineVariables) =>
+     `${JSON.stringify({ note: BASELINE_NOTE, fileKey, variables } satisfies TBaselineFile, null, 2)}\n`;
+   
+   /**
+    * 建检查器：解析时每产出一个值调一次 resolve，拿回应写进产物的值。
+    * previous 为空（没有基线 / --accept-local）时不做检查，只记录新基线。
+    */
+   export function createPublishedGuard(published: FigmaPublishedResponse, previous: TBaselineVariables | undefined) {
+     const baseline: TBaselineVariables = {};
+     const drifts: TDrift[] = [];
+     const restored: TRestored[] = [];
+   
+     const resolve = ({
+       variableId,
+       name,
+       mode,
+       value,
+       aliasOf,
+     }: {
+       variableId: string;
+       /** 集合 / 变量名，用于提示 */
+       name: string;
+       mode: string;
+       /** 已转换好的产物值（#hex / px / var(--xx)） */
+       value: string;
+       aliasOf?: string;
+     }): string => {
+       const updatedAt = published.meta.variables[variableId]?.updatedAt ?? "";
+       const before = previous?.[variableId];
+       const old = before?.values[mode];
+       const changed = old !== undefined && (old.aliasOf || aliasOf ? old.aliasOf !== aliasOf : old.value !== value);
+       const keepOld = changed && updatedAt !== "" && before?.updatedAt === updatedAt;
+   
+       if (keepOld) drifts.push({ name, mode, from: old.value, to: value });
+   
+       const next = keepOld ? old : { value, ...(aliasOf ? { aliasOf } : {}) };
+       baseline[variableId] ??= { name, updatedAt, values: {} };
+       baseline[variableId].values[mode] = next;
+   
+       return next.value;
+     };
+   
+     /** 基线里有没有这个变量（本地删了还能不能补值） */
+     const has = (variableId: string) => Boolean(previous?.[variableId]);
+   
+     /** 本地已删、仍已发布的变量：取基线里这个 mode 的旧值，基线没有就回 undefined */
+     const restore = ({
+       variableId,
+       name,
+       mode,
+     }: {
+       variableId: string;
+       name: string;
+       mode: string;
+     }): string | undefined => {
+       const before = previous?.[variableId];
+       const old = before?.values[mode];
+       if (!before || !old) return undefined;
+   
+       if (!baseline[variableId]) {
+         restored.push({ name });
+         baseline[variableId] = { name, updatedAt: before.updatedAt, values: {} };
+       }
+       baseline[variableId].values[mode] = old;
+   
+       return old.value;
+     };
+   
+     return { resolve, has, restore, baseline, drifts, restored };
+   }
+   
+   /** 报告最多列这么多条，其余只给数量 */
+   const MAX_DRIFT_LINES = 50;
+   
+   /** 未发布改动（改值 + 本地删除）的报告；没有改动回空数组 */
+   export function formatGuardReport({ drifts, restored }: { drifts: TDrift[]; restored: TRestored[] }, strict: boolean) {
+     return [...formatDrifts(drifts, strict), ...formatRestored(restored, strict)];
+   }
+   
+   function formatRestored(restored: TRestored[], strict: boolean) {
+     if (restored.length === 0) return [];
+   
+     return [
+       strict
+         ? `✗ ${restored.length} 个已发布变量在 Figma 本地被删了但没发布删除（--strict），本次未写任何文件：`
+         : `⚠️ ${restored.length} 个已发布变量在 Figma 本地被删了但没发布删除，已沿用上次的值：`,
+       ...restored.slice(0, MAX_DRIFT_LINES).map(({ name }) => `  ${name}`),
+       ...(restored.length > MAX_DRIFT_LINES ? [`  …其余 ${restored.length - MAX_DRIFT_LINES} 个省略`] : []),
+       "  确认要删除：请设计发布库后再拉，产物会随已发布清单去掉",
+     ];
+   }
+   
+   function formatDrifts(drifts: TDrift[], strict: boolean) {
+     if (drifts.length === 0) return [];
+   
+     return [
+       strict
+         ? `✗ ${drifts.length} 个变量值在 Figma 本地改了但没重新发布（--strict），本次未写任何文件：`
+         : `⚠️ ${drifts.length} 个变量值在 Figma 本地改了但没重新发布，已沿用上次的值：`,
+       ...drifts.slice(0, MAX_DRIFT_LINES).map(({ name, mode, from, to }) => `  ${name}（${mode}）：${from} → 本地 ${to}`),
+       ...(drifts.length > MAX_DRIFT_LINES ? [`  …其余 ${drifts.length - MAX_DRIFT_LINES} 个省略`] : []),
+       "  确认要用本地值：请设计先发布库再拉；或带 --accept-local 直接采用本地值",
+     ];
+   }
+   ```
+
 ## 3️⃣ 快捷指令
 
 ```json
@@ -861,4 +1209,15 @@ Figma 设计变量
     "gen-figma-variables": "tsx scripts/gen-figma-variables/index.ts",
   }
 }
+```
+
+```shell
+# 默认：有未发布改动时沿用基线旧值并警告
+$ pnpm gen-figma-variables
+
+# 有未发布改动就报错退出，不写任何文件
+$ pnpm gen-figma-variables --strict
+
+# 不检查，直接采用本地值并重建基线
+$ pnpm gen-figma-variables --accept-local
 ```
